@@ -44,6 +44,8 @@ font-size:13px;line-height:1.5;display:none;overflow-wrap:anywhere}
     <input id="bot_id" name="bot_id" autocomplete="username" placeholder="Enter Bot ID" required>
     <label for="password">PASSWORD</label>
     <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Enter password" required>
+    <label for="room_name">ROOM NAME</label>
+    <input id="room_name" name="room_name" autocomplete="off" placeholder="Enter room name" required>
     <button id="connectBtn" type="submit">CONNECT BOT</button>
   </form>
   <div id="status" role="status"></div>
@@ -61,7 +63,7 @@ form.addEventListener('submit',async e=>{
   try{
     const response=await fetch('/api/connect',{method:'POST',
       headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({bot_id:form.bot_id.value.trim(),password:form.password.value})
+      body:JSON.stringify({bot_id:form.bot_id.value.trim(),password:form.password.value,room_name:form.room_name.value.trim()})
     });
     const data=await response.json();
     statusBox.textContent=data.message||'Request completed.';
@@ -82,9 +84,10 @@ def connect():
     data = request.get_json(silent=True) or {}
     bot_id = str(data.get("bot_id", "")).strip()
     password = str(data.get("password", ""))
+    room_name = str(data.get("room_name", "")).strip()
 
-    if not bot_id or not password:
-        return jsonify(ok=False, message="Bot ID aur password dono enter karo."), 400
+    if not bot_id or not password or not room_name:
+        return jsonify(ok=False, message="Bot ID, password aur room name teeno enter karo."), 400
 
     # Do not log or store the supplied password.
     if not HOWDIES_LOGIN_CONFIGURED:
@@ -92,11 +95,13 @@ def connect():
             ok=False,
             message=("Panel ready hai, lekin Howdies automatic login abhi connect nahi hai. "
                      "Available protocol document mein login endpoint, token method aur "
-                     "automatic room-ID discovery nahi diye gaye. In details ke bina "
-                     "token/room ID guess karna safe ya reliable nahi hoga.")
+                     "automatic room lookup/join method nahi diye gaye. Room name panel se backend ko "
+                     "bheja ja raha hai, lekin actual Howdies login aur room join tabhi chalega "
+                     "jab unka real API/WebSocket method milega.")
         ), 501
 
     return jsonify(ok=False, message="Howdies adapter abhi implement nahi hua."), 501
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
+  
