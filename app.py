@@ -2,11 +2,12 @@
 from flask import Flask, request, jsonify, render_template_string
 import requests
 import os
+import logging
 
 app = Flask(__name__)
+logging.basicConfig(level=logging.INFO)
 
 LOGIN_URL = "https://api.howdies.app/api/login"
-WS_URL = "wss://app.howdies.app/howdies?token="
 
 PAGE = r"""
 <!DOCTYPE html>
@@ -18,197 +19,428 @@ PAGE = r"""
 <style>
 *{box-sizing:border-box}
 body{
- margin:0;min-height:100vh;display:grid;place-items:center;
- padding:18px;background:radial-gradient(circle at top,#263b68,#080d18);
- font-family:Arial;color:#fff
+ margin:0;padding:18px;background:#090f1d;color:#fff;
+ font-family:Arial,sans-serif
 }
 .panel{
- width:min(100%,410px);padding:27px;border-radius:22px;
- background:#101a30;border:1px solid #344568;
- box-shadow:0 22px 70px #0008
+ max-width:650px;margin:20px auto;padding:22px;
+ background:#131f35;border:1px solid #304363;
+ border-radius:18px
 }
-.logo{font-size:12px;letter-spacing:4px;color:#8daeff;font-weight:bold}
-h1{font-size:27px;margin:12px 0 7px}
-.sub{font-size:13px;color:#9eacc8;margin-bottom:24px}
-label{display:block;font-size:12px;color:#c5d0e7;margin-bottom:8px}
+h1{margin:8px 0 5px}
+.sub{color:#9caecc;font-size:13px}
+label{display:block;margin:16px 0 7px;font-size:12px;color:#bdcbed}
 input{
- width:100%;padding:14px;margin-bottom:17px;
- border:1px solid #354665;border-radius:11px;
- background:#0b1324;color:white;font-size:15px;outline:none
+ width:100%;padding:13px;border-radius:9px;
+ border:1px solid #35496b;background:#091426;color:white
 }
-input:focus{border-color:#83a5ff}
 button{
- width:100%;padding:14px;border:0;border-radius:11px;
- background:linear-gradient(100deg,#527dff,#875dff);
- color:white;font-weight:bold;letter-spacing:1px
+ padding:13px;border:0;border-radius:9px;
+ background:#637cff;color:white;font-weight:bold;
+ cursor:pointer
 }
-button:disabled{opacity:.6}
+.actions{display:flex;gap:10px;margin-top:18px}
+.actions button{flex:1}
+#stop{background:#3a4b66}
 #status{
- display:none;margin-top:17px;padding:13px;border-radius:10px;
- background:#101d34;color:#c6d6f5;font-size:13px;line-height:1.6;
+ padding:12px;background:#091426;
+ border-radius:9px;margin-top:15px;font-size:13px
+}
+#logs{
+ background:#070c16;border:1px solid #263651;
+ border-radius:10px;padding:12px;height:280px;
+ overflow:auto;font:12px/1.7 monospace;
  overflow-wrap:anywhere
 }
+.log{border-bottom:1px solid #19253a;padding:3px}
+.ok{color:#80e8a9}
+.bad{color:#ff8d8d}
+.warn{color:#ffd17b}
+.head{display:flex;justify-content:space-between;align-items:center}
+.head button{padding:8px;background:#344662}
 </style>
 </head>
 <body>
-<main class="panel">
- <div class="logo">HOWDIES • AUDIO</div>
+
+<div class="panel">
+ <div style="color:#91aaff;letter-spacing:3px;font-size:11px">
+ HOWDIES • AUDIO
+ </div>
  <h1>Bot Control</h1>
- <p class="sub">Connect your bot to a live audio room.</p>
+ <p class="sub">Connect your Howdies bot account.</p>
 
  <form id="form">
   <label>BOT ID</label>
-  <input id="bot" placeholder="Enter Bot ID" required>
+  <input id="bot" required placeholder="Enter Bot ID">
 
   <label>PASSWORD</label>
-  <input id="pass" type="password" placeholder="Enter password" required>
+  <input id="password" type="password" required placeholder="Enter Password">
 
   <label>ROOM NAME</label>
-  <input id="room" placeholder="Enter room name" required>
+  <input id="room" required placeholder="Enter Room Name">
 
-  <label>ROOM PASSWORD (OPTIONAL)</label>
-  <input id="roompass" type="password" placeholder="Room password">
+  <label>ROOM PASSWORD</label>
+  <input id="roompass" type="password" placeholder="Optional">
 
-  <button id="connect">CONNECT BOT</button>
+  <div class="actions">
+   <button id="connect">CONNECT BOT</button>
+   <button id="stop" type="button" disabled>STOP</button>
+  </div>
  </form>
 
- <div id="status"></div>
-</main>
+ <div id="status">Disconnected</div>
+</div>
+
+<div class="panel">
+ <div class="head">
+  <b>LIVE LOGS</b>
+  <div>
+   <button id="copy" type="button">COPY</button>
+   <button id="clear" type="button">CLEAR</button>
+  </div>
+ </div>
+ <br>
+ <div id="logs"></div>
+</div>
 
 <script>
-const form=document.getElementById("form");
-const btn=document.getElementById("connect");
-const statusBox=document.getElementById("status");
+const $=id=>document.getElementById(id);
 
-function show(message){
- statusBox.style.display="block";
- statusBox.textContent=message;
+let ws=null;
+let roomId=null;
+let generatedId=null;
+let running=false;
+let messages=[];
+let logs=[];
+
+function log(message,type=""){
+ const time=new Date().toLocaleTimeString();
+ const line="["+time+"] "+message;
+ logs.push(line);
+
+ const div=document.createElement("div");
+ div.className="log "+type;
+ div.textContent=line;
+
+ $("logs").appendChild(div);
+ $("logs").scrollTop=$("logs").scrollHeight;
 }
 
-form.addEventListener("submit",async e=>{
- e.preventDefault();
+function status(message){
+ $("status").textContent=message;
+}
 
- btn.disabled=true;
- btn.textContent="CONNECTING...";
- show("Connecting to Howdies...");
+function safe(obj){
+ return JSON.stringify(obj,(key,value)=>{
+  if(/password|token/i.test(key)) return "[HIDDEN]";
+  return value;
+ });
+}
+
+function findValue(obj,keys,depth=0){
+ if(!obj || typeof obj!=="object" || depth>5) return null;
+
+ for(const key of keys){
+  if(obj[key]!==undefined && obj[key]!==null && obj[key]!==""){
+   return obj[key];
+  }
+ }
+
+ for(const value of Object.values(obj)){
+  if(value && typeof value==="object"){
+   const found=findValue(value,keys,depth+1);
+   if(found!==null) return found;
+  }
+ }
+ return null;
+}
+
+function send(payload){
+ if(!ws || ws.readyState!==WebSocket.OPEN){
+  throw Error("WebSocket is not connected");
+ }
+ ws.send(JSON.stringify(payload));
+ log("SEND: "+safe(payload));
+}
+
+function waitMessage(test,timeout=12000){
+ return new Promise((resolve,reject)=>{
+  const start=Date.now();
+
+  const timer=setInterval(()=>{
+   const found=messages.find(test);
+
+   if(found){
+    clearInterval(timer);
+    resolve(found);
+   }else if(Date.now()-start>timeout){
+    clearInterval(timer);
+    reject(Error("Server response timeout"));
+   }
+  },100);
+ });
+}
+
+function onMessage(event){
+ let data;
 
  try{
-  const response=await fetch("/api/login",{
+  data=JSON.parse(event.data);
+ }catch{
+  log("Invalid JSON received","warn");
+  return;
+ }
+
+ messages.push(data);
+ log("RECEIVED: "+safe(data));
+}
+
+async function connectBot(event){
+ event.preventDefault();
+
+ if(running) return;
+
+ running=true;
+ messages=[];
+ logs=[];
+ $("logs").innerHTML="";
+ $("connect").disabled=true;
+ $("stop").disabled=false;
+
+ const username=$("bot").value.trim();
+ const password=$("password").value;
+ const roomName=$("room").value.trim();
+ const roomPassword=$("roompass").value;
+
+ try{
+
+  // STEP 1: TOKEN GENERATION
+
+  status("Generating token...");
+  log("STEP 1: Requesting fresh Howdies token");
+
+  const response=await fetch("/api/token",{
    method:"POST",
    headers:{"Content-Type":"application/json"},
-   body:JSON.stringify({
-    username:document.getElementById("bot").value.trim(),
-    password:document.getElementById("pass").value
-   })
+   body:JSON.stringify({username,password})
   });
 
-  const data=await response.json();
+  const auth=await response.json();
 
-  if(!response.ok || !data.ok){
-   throw new Error(data.message || "Login failed");
+  log("Token API HTTP "+response.status+": "+safe(auth),
+      response.ok?"ok":"bad");
+
+  if(!response.ok){
+   throw Error(auth.message || auth.error || "Token API rejected login");
   }
 
-  if(!data.token){
-   throw new Error("Login response mein token nahi mila.");
+  const token=findValue(auth,[
+   "token","accessToken","access_token","authToken","jwt"
+  ]);
+
+  generatedId=findValue(auth,[
+   "generatedId","GeneratedID","userId","user_id","id"
+  ]);
+
+  if(!token){
+   throw Error("Token field not found in API response");
   }
 
-  show("Login successful. WebSocket connection is being started.");
+  log("Fresh token generated successfully","ok");
 
-  const ws=new WebSocket(
-   "wss://app.howdies.app/howdies?token="+
-   encodeURIComponent(data.token)
+  // STEP 2: WEBSOCKET
+
+  status("Connecting WebSocket...");
+  log("STEP 2: Connecting with generated token");
+
+  ws=new WebSocket(
+   "wss://app.howdies.app/howdies?token="+encodeURIComponent(token)
   );
 
-  ws.onopen=()=>{
-   ws.send(JSON.stringify({
-    handler:"login",
-    username:document.getElementById("bot").value.trim(),
-    password:document.getElementById("pass").value
-   }));
+  await new Promise((resolve,reject)=>{
+   const timeout=setTimeout(
+    ()=>reject(Error("WebSocket connection timeout")),15000
+   );
 
-   show("WebSocket connected. Authenticating bot...");
+   ws.onopen=()=>{
+    clearTimeout(timeout);
+    resolve();
+   };
+
+   ws.onerror=()=>{
+    clearTimeout(timeout);
+    reject(Error("WebSocket connection failed"));
+   };
+  });
+
+  log("WebSocket connected","ok");
+  ws.onmessage=onMessage;
+
+  ws.onclose=(event)=>{
+   log("WebSocket closed: "+event.code+" "+event.reason,"warn");
+   status("Disconnected");
+   running=false;
+   $("connect").disabled=false;
+   $("stop").disabled=true;
   };
 
-  ws.onmessage=event=>{
-   let msg;
+  // STEP 3: LOGIN PAYLOAD
 
-   try{msg=JSON.parse(event.data)}
-   catch(e){return}
+  status("Sending login payload...");
+  log("STEP 3: Sending WebSocket login");
 
-   console.log("Howdies response:",msg);
+  send({
+   handler:"login",
+   username:username,
+   password:password
+  });
 
-   if(msg.error || msg.success===false){
-    show("Howdies error: "+(msg.message || msg.error || "Request failed"));
-    return;
-   }
+  const loginResponse=await waitMessage(data=>{
+   const s=JSON.stringify(data).toLowerCase();
 
-   const generatedId=
-    data.generated_id ||
-    data.user_id ||
-    msg.id ||
-    msg.userId;
+   return (
+    data.type==="login-success" ||
+    data.type==="login_success" ||
+    data.handler==="login" ||
+    data.action==="login"
+   ) && !/error|fail|invalid|unauthor/.test(s);
 
-   if(!window.roomRequestSent && generatedId &&
-      (msg.handler==="login" ||
-       msg.type==="login-success" ||
-       msg.handler==="login-success")){
+  });
 
-    window.roomRequestSent=true;
+  log("Login response received: "+safe(loginResponse),"ok");
 
-    ws.send(JSON.stringify({
-     handler:"joinchatroom",
-     id:generatedId,
-     name:document.getElementById("room").value.trim(),
-     roomPassword:document.getElementById("roompass").value
-    }));
+  if(!generatedId){
+   generatedId=findValue(loginResponse,[
+    "generatedId","GeneratedID","userId","user_id","id"
+   ]);
+  }
 
-    show("Login confirmed. Requesting room...");
-   }
+  if(!generatedId){
+   throw Error("GeneratedID missing in login response");
+  }
 
-   if(msg.handler==="joinchatroom" ||
-      msg.type==="joinchatroom-success" ||
-      msg.type==="room-joined"){
+  // EXACT ONE SECOND WAIT
 
-    const roomId=
-     msg.roomid ||
-     msg.roomId ||
-     msg.data?.roomid ||
-     msg.data?.roomId;
+  status("Login successful. Waiting 1 second...");
+  log("Login successful. Waiting exactly 1 second");
 
-    if(roomId){
-     show("Chatroom joined. Room ID: "+roomId+
-          ". Audio-room connection is the next step.");
-    }else{
-     show("Room response received. Room ID field was not identified. Check browser console.");
-    }
-   }
+  await new Promise(resolve=>setTimeout(resolve,1000));
 
-   if(msg.handler==="audioroom" && msg.type==="error"){
-    show("Audio error: "+(msg.data?.message || "Unknown error"));
-   }
-  };
+  // STEP 4: JOIN CHATROOM
 
-  ws.onerror=()=>{
-   show("WebSocket connection error.");
-   btn.disabled=false;
-   btn.textContent="CONNECT BOT";
-  };
+  status("Joining chatroom...");
+  log("STEP 4: Sending room join payload");
 
-  ws.onclose=()=>{
-   btn.disabled=false;
-   btn.textContent="CONNECT BOT";
-  };
+  send({
+   handler:"joinchatroom",
+   id:String(generatedId),
+   name:roomName,
+   roomPassword:roomPassword
+  });
 
-  document.getElementById("pass").value="";
+  const roomResponse=await waitMessage(data=>{
+   const s=JSON.stringify(data).toLowerCase();
+
+   return (
+    data.type==="chatroom-joined" ||
+    data.type==="joinchatroom-success" ||
+    data.handler==="joinchatroom" ||
+    data.action==="joinchatroom"
+   ) && !/error|fail|invalid|not found/.test(s);
+
+  });
+
+  log("Room response: "+safe(roomResponse),"ok");
+
+  roomId=findValue(roomResponse,[
+   "roomId","roomid","chatroomId","chatRoomId"
+  ]);
+
+  if(!roomId){
+   throw Error("Room ID not found in room response");
+  }
+
+  log("Chatroom joined. Room ID: "+roomId,"ok");
+  status("Chatroom joined. Room ID: "+roomId);
+
+  // STEP 5: AUDIO ROOM SIGNALING JOIN
+
+  status("Joining audio room...");
+  log("STEP 5: Sending AudioRoom join");
+
+  send({
+   handler:"audioroom",
+   action:"join",
+   roomId:String(roomId)
+  });
+
+  log("AudioRoom join request sent","ok");
+  log("Waiting for transport-created response");
+
+  const transport=await waitMessage(data=>
+   data.handler==="audioroom" &&
+   data.type==="transport-created"
+  ,15000);
+
+  log("Audio transport response received","ok");
+
+  status("Audio transport created. Media setup still required.");
+
+  log("This version does not yet complete mediasoup microphone publishing","warn");
 
  }catch(error){
-  show(error.message);
-  btn.disabled=false;
-  btn.textContent="CONNECT BOT";
+
+  log("ERROR: "+error.message,"bad");
+  status("Failed: "+error.message);
+
+  running=false;
+  $("connect").disabled=false;
+  $("stop").disabled=true;
  }
-});
+}
+
+async function stopBot(){
+
+ try{
+  if(ws && ws.readyState===WebSocket.OPEN){
+   if(roomId){
+    send({
+     handler:"audioroom",
+     action:"leave",
+     roomId:String(roomId)
+    });
+   }
+   ws.close();
+  }
+ }catch(error){
+  log("Stop error: "+error.message,"bad");
+ }
+
+ running=false;
+ roomId=null;
+ status("Disconnected");
+ $("connect").disabled=false;
+ $("stop").disabled=true;
+ log("Bot stopped");
+}
+
+$("form").addEventListener("submit",connectBot);
+$("stop").addEventListener("click",stopBot);
+
+$("clear").onclick=()=>{
+ $("logs").innerHTML="";
+ logs=[];
+};
+
+$("copy").onclick=async()=>{
+ try{
+  await navigator.clipboard.writeText(logs.join("\n"));
+  log("Logs copied","ok");
+ }catch(error){
+  log("Copy failed: "+error.message,"bad");
+ }
+};
 </script>
-</main>
 </body>
 </html>
 """
@@ -218,18 +450,15 @@ def home():
     return render_template_string(PAGE)
 
 
-@app.post("/api/login")
-def login():
+@app.post("/api/token")
+def token():
     data = request.get_json(silent=True) or {}
 
     username = str(data.get("username", "")).strip()
     password = str(data.get("password", ""))
 
     if not username or not password:
-        return jsonify(
-            ok=False,
-            message="Bot ID aur password enter karo."
-        ), 400
+        return jsonify(message="Bot ID and password required"), 400
 
     try:
         response = requests.post(
@@ -238,62 +467,37 @@ def login():
                 "username": username,
                 "password": password
             },
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json"
+            },
             timeout=20
         )
 
         try:
             result = response.json()
         except ValueError:
-            return jsonify(
-                ok=False,
-                message="Howdies API ne JSON response nahi diya."
-            ), 502
+            result = {
+                "message": "Howdies returned non-JSON response",
+                "response": response.text[:1000]
+            }
 
-        if not response.ok:
-            return jsonify(
-                ok=False,
-                message=result.get("message", "Howdies login failed.")
-            ), 401
-
-        def find_value(obj, keys):
-            if isinstance(obj, dict):
-                for key in keys:
-                    if obj.get(key) not in (None, ""):
-                        return obj[key]
-
-                for value in obj.values():
-                    found = find_value(value, keys)
-                    if found not in (None, ""):
-                        return found
-
-            return None
-
-        token = find_value(
-            result,
-            ["token", "accessToken", "access_token", "authToken"]
+        app.logger.info(
+            "Howdies token API HTTP status: %s",
+            response.status_code
         )
 
-        generated_id = find_value(
-            result,
-            ["id", "userId", "userID", "generatedId"]
-        )
+        return jsonify(result), response.status_code
 
-        if not token:
-            return jsonify(
-                ok=False,
-                message="Login hua, lekin token response field nahi mila. API response format check karna hoga."
-            ), 502
+    except requests.RequestException as error:
+        app.logger.error(
+            "Howdies API connection error: %s",
+            type(error).__name__
+        )
 
         return jsonify(
-            ok=True,
-            token=token,
-            generated_id=generated_id
-        )
-
-    except requests.RequestException:
-        return jsonify(
-            ok=False,
-            message="Howdies API se connection nahi ho saka."
+            message="Could not connect to Howdies API",
+            error=type(error).__name__
         ), 502
 
 
